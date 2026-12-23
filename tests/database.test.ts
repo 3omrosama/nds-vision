@@ -1,14 +1,67 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
-import { SqliteClient } from '../electron/database/sqlite-client';
+import Database from 'better-sqlite3';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  SqliteClient,
+  type SqliteDriverLike,
+  type TransactionErrorWithRollback,
+} from '../electron/database/sqlite-client';
 import { runMigrations } from '../electron/database/migrator';
 import { VmsEngine } from '../electron/core/vms-engine';
 import { Logger } from '../electron/core/logger';
 import { createTestSafeStorageCipher } from './helpers/test-cipher';
 
 const silentLogger = new Logger('Test', () => {});
+
+function createFaultInjectingDriver(
+  shouldFail: (sql: string, callCount: number) => Error | null
+) {
+  const realDb = new Database(':memory:');
+  const executedSql: string[] = [];
+  const counts = new Map<string, number>();
+  let armed = false;
+
+  const wrapper: SqliteDriverLike = {
+    get inTransaction() {
+      return realDb.inTransaction;
+    },
+    get open() {
+      return realDb.open;
+    },
+    exec(sql: string) {
+      if (armed) {
+        executedSql.push(sql);
+        const count = (counts.get(sql) ?? 0) + 1;
+        counts.set(sql, count);
+        const injected = shouldFail(sql, count);
+        if (injected) {
+          throw injected;
+        }
+      }
+      return realDb.exec(sql);
+    },
+    prepare(sql: string) {
+      return realDb.prepare(sql);
+    },
+    pragma(sql: string, options?: { simple?: boolean }) {
+      return realDb.pragma(sql, options);
+    },
+    close() {
+      return realDb.close();
+    },
+  };
+
+  return {
+    wrapper,
+    realDb,
+    executedSql,
+    arm() {
+      armed = true;
+    },
+  };
+}
 
 describe('Native SQLite Database, WAL Mode, Rollback & Foreign Keys', () => {
   it('applies initial schema migration idempotently, enables foreign keys, and creates all tables', async () => {
@@ -49,7 +102,6 @@ describe('Native SQLite Database, WAL Mode, Rollback & Foreign Keys', () => {
     runMigrations(db);
     const now = new Date().toISOString();
 
-    // Inserting a channel referencing a non-existent device MUST fail
     expect(() =>
       db.run(
         `INSERT INTO camera_channels (id, device_id, channel_number, name, enabled, ptz_supported, audio_supported, status, created_at, updated_at)
@@ -61,7 +113,7 @@ describe('Native SQLite Database, WAL Mode, Rollback & Foreign Keys', () => {
     db.close();
   });
 
-  it('rolls back outer transactions and nested savepoints atomically on error', async () => {
+  it('supports normal nested commit and partial nested savepoint rollback', async () => {
     const db = await SqliteClient.open(':memory:');
     runMigrations(db);
     const now = new Date().toISOString();
@@ -78,32 +130,267 @@ describe('Native SQLite Database, WAL Mode, Rollback & Foreign Keys', () => {
       })
     ).toThrow('Simulated crash mid-transaction');
 
+    expect(db.getTransactionDepth()).toBe(0);
     expect(db.all(`SELECT id FROM camera_groups`)).toHaveLength(0);
 
-    // Nested savepoint rollback: inner insert rolls back, outer insert commits
+    // Nested commit + nested savepoint rollback inside the same outer transaction
     db.transaction(() => {
+      expect(db.getTransactionDepth()).toBe(1);
       db.run(
         `INSERT INTO camera_groups (id, name, location, description, created_at, updated_at)
          VALUES (?, ?, '', '', ?, ?)`,
         ['grp_outer', 'Outer Branch', now, now]
       );
 
+      // Nested commit succeeds
+      db.transaction(() => {
+        expect(db.getTransactionDepth()).toBe(2);
+        db.run(
+          `INSERT INTO camera_groups (id, name, location, description, created_at, updated_at)
+           VALUES (?, ?, '', '', ?, ?)`,
+          ['grp_nested_ok', 'Nested OK Branch', now, now]
+        );
+      });
+      expect(db.getTransactionDepth()).toBe(1);
+
+      // Nested rollback reverts only inner insert
       expect(() =>
         db.transaction(() => {
+          expect(db.getTransactionDepth()).toBe(2);
           db.run(
             `INSERT INTO camera_groups (id, name, location, description, created_at, updated_at)
              VALUES (?, ?, '', '', ?, ?)`,
-            ['grp_inner', 'Inner Branch', now, now]
+            ['grp_inner_fail', 'Inner Branch', now, now]
           );
           throw new Error('Inner failure');
         })
       ).toThrow('Inner failure');
+      expect(db.getTransactionDepth()).toBe(1);
     });
 
+    expect(db.getTransactionDepth()).toBe(0);
     const rows = db.all<{ id: string }>(`SELECT id FROM camera_groups ORDER BY id ASC`);
-    expect(rows.map((r) => r.id)).toEqual(['grp_outer']);
+    expect(rows.map((r) => r.id)).toEqual(['grp_nested_ok', 'grp_outer']);
 
     db.close();
+  });
+
+  it('restores transactionDepth when BEGIN IMMEDIATE fails and allows subsequent transactions', () => {
+    const { wrapper, realDb, executedSql, arm } = createFaultInjectingDriver((sql, count) => {
+      if (sql === 'BEGIN IMMEDIATE' && count === 1) {
+        return new Error('SQLITE_BUSY: database is locked on BEGIN');
+      }
+      return null;
+    });
+
+    const db = SqliteClient.fromDriver(wrapper);
+    runMigrations(db);
+    arm();
+    const now = new Date().toISOString();
+
+    expect(() =>
+      db.transaction(() => {
+        db.run(
+          `INSERT INTO camera_groups (id, name, location, description, created_at, updated_at)
+           VALUES ('grp_never', 'Never', '', '', ?, ?)`,
+          [now, now]
+        );
+      })
+    ).toThrow('SQLITE_BUSY: database is locked on BEGIN');
+
+    // Depth must remain 0 and no spurious ROLLBACK should have been issued
+    expect(db.getTransactionDepth()).toBe(0);
+    expect(realDb.inTransaction).toBe(false);
+    expect(executedSql.filter((s) => s === 'ROLLBACK')).toHaveLength(0);
+
+    // Subsequent transaction must succeed cleanly as a real outer transaction
+    db.transaction(() => {
+      expect(db.getTransactionDepth()).toBe(1);
+      db.run(
+        `INSERT INTO camera_groups (id, name, location, description, created_at, updated_at)
+         VALUES ('grp_after_begin_fail', 'Recovered', '', '', ?, ?)`,
+        [now, now]
+      );
+    });
+
+    expect(db.getTransactionDepth()).toBe(0);
+    expect(db.all<{ id: string }>(`SELECT id FROM camera_groups`).map((r) => r.id)).toEqual([
+      'grp_after_begin_fail',
+    ]);
+
+    db.close();
+    expect(realDb.open).toBe(false);
+  });
+
+  it('restores nested state when SAVEPOINT creation fails and supports outer rollback after nested failure', () => {
+    const { wrapper, realDb, executedSql, arm } = createFaultInjectingDriver((sql, count) => {
+      if (sql === 'SAVEPOINT nds_sp_1' && count === 1) {
+        return new Error('Simulated SAVEPOINT creation failure');
+      }
+      return null;
+    });
+
+    const db = SqliteClient.fromDriver(wrapper);
+    runMigrations(db);
+    arm();
+    const now = new Date().toISOString();
+
+    // Case 1: Outer catches SAVEPOINT failure, state is restored to depth=1, and outer commits cleanly
+    db.transaction(() => {
+      db.run(
+        `INSERT INTO camera_groups (id, name, location, description, created_at, updated_at)
+         VALUES ('grp_survives', 'Survives', '', '', ?, ?)`,
+        [now, now]
+      );
+
+      expect(() =>
+        db.transaction(() => {
+          db.run(
+            `INSERT INTO camera_groups (id, name, location, description, created_at, updated_at)
+             VALUES ('grp_unreached', 'Unreached', '', '', ?, ?)`,
+            [now, now]
+          );
+        })
+      ).toThrow('Simulated SAVEPOINT creation failure');
+
+      expect(db.getTransactionDepth()).toBe(1);
+      expect(realDb.inTransaction).toBe(true);
+    });
+
+    expect(db.getTransactionDepth()).toBe(0);
+    expect(executedSql.filter((s) => s === 'ROLLBACK TO SAVEPOINT nds_sp_1')).toHaveLength(0);
+    expect(db.all<{ id: string }>(`SELECT id FROM camera_groups`).map((r) => r.id)).toEqual([
+      'grp_survives',
+    ]);
+
+    // Case 2: Nested transaction fails and propagates -> outer rolls back cleanly
+    expect(() =>
+      db.transaction(() => {
+        db.run(
+          `INSERT INTO camera_groups (id, name, location, description, created_at, updated_at)
+           VALUES ('grp_outer_aborted', 'Outer Aborted', '', '', ?, ?)`,
+          [now, now]
+        );
+        db.transaction(() => {
+          db.run(
+            `INSERT INTO camera_groups (id, name, location, description, created_at, updated_at)
+             VALUES ('grp_nested_aborted', 'Nested Aborted', '', '', ?, ?)`,
+            [now, now]
+          );
+          throw new Error('Fatal nested error');
+        });
+      })
+    ).toThrow('Fatal nested error');
+
+    expect(db.getTransactionDepth()).toBe(0);
+    expect(realDb.inTransaction).toBe(false);
+    expect(db.all<{ id: string }>(`SELECT id FROM camera_groups`).map((r) => r.id)).toEqual([
+      'grp_survives',
+    ]);
+
+    db.close();
+    expect(realDb.open).toBe(false);
+  });
+
+  it('restores transactionDepth on COMMIT and RELEASE SAVEPOINT failures without corrupting subsequent transactions', () => {
+    const { wrapper, realDb, arm } = createFaultInjectingDriver((sql, count) => {
+      if (sql === 'COMMIT' && count === 1) {
+        return new Error('SQLITE_BUSY: commit failed');
+      }
+      if (sql === 'RELEASE SAVEPOINT nds_sp_1' && count === 1) {
+        return new Error('Simulated RELEASE SAVEPOINT failure');
+      }
+      return null;
+    });
+
+    const db = SqliteClient.fromDriver(wrapper);
+    runMigrations(db);
+    arm();
+    const now = new Date().toISOString();
+
+    // 1. COMMIT failure rolls back open transaction and restores depth=0
+    expect(() =>
+      db.transaction(() => {
+        db.run(
+          `INSERT INTO camera_groups (id, name, location, description, created_at, updated_at)
+           VALUES ('grp_commit_fail', 'Commit Fail', '', '', ?, ?)`,
+          [now, now]
+        );
+      })
+    ).toThrow('SQLITE_BUSY: commit failed');
+
+    expect(db.getTransactionDepth()).toBe(0);
+    expect(realDb.inTransaction).toBe(false);
+    expect(db.all(`SELECT id FROM camera_groups`)).toHaveLength(0);
+
+    // 2. RELEASE SAVEPOINT failure rolls back savepoint, restores depth=1, and allows outer to commit
+    db.transaction(() => {
+      db.run(
+        `INSERT INTO camera_groups (id, name, location, description, created_at, updated_at)
+         VALUES ('grp_outer_ok', 'Outer OK', '', '', ?, ?)`,
+        [now, now]
+      );
+
+      expect(() =>
+        db.transaction(() => {
+          db.run(
+            `INSERT INTO camera_groups (id, name, location, description, created_at, updated_at)
+             VALUES ('grp_release_fail', 'Release Fail', '', '', ?, ?)`,
+            [now, now]
+          );
+        })
+      ).toThrow('Simulated RELEASE SAVEPOINT failure');
+
+      expect(db.getTransactionDepth()).toBe(1);
+    });
+
+    expect(db.getTransactionDepth()).toBe(0);
+    expect(realDb.inTransaction).toBe(false);
+    expect(db.all<{ id: string }>(`SELECT id FROM camera_groups`).map((r) => r.id)).toEqual([
+      'grp_outer_ok',
+    ]);
+
+    db.close();
+    expect(realDb.open).toBe(false);
+  });
+
+  it('preserves original error, records rollback errors, restores depth, and closes cleanly when ROLLBACK throws', () => {
+    const rollbackLogSpy = vi.fn();
+    const { wrapper, realDb, arm } = createFaultInjectingDriver((sql) => {
+      if (sql === 'ROLLBACK') {
+        return new Error('Simulated catastrophic ROLLBACK error');
+      }
+      return null;
+    });
+
+    const db = SqliteClient.fromDriver(wrapper, { onRollbackError: rollbackLogSpy });
+    runMigrations(db);
+    arm();
+
+    const originalError = new Error('Original business logic error');
+    let caught: TransactionErrorWithRollback | undefined;
+
+    try {
+      db.transaction(() => {
+        throw originalError;
+      });
+    } catch (err) {
+      caught = err as TransactionErrorWithRollback;
+    }
+
+    // Original error MUST be preserved (never masked by rollback error)
+    expect(caught).toBe(originalError);
+    expect(caught?.rollbackErrors).toHaveLength(1);
+    expect(caught?.rollbackErrors?.[0].operation).toBe('ROLLBACK');
+    expect((caught?.rollbackErrors?.[0].error as Error).message).toBe(
+      'Simulated catastrophic ROLLBACK error'
+    );
+    expect(rollbackLogSpy).toHaveBeenCalledTimes(1);
+
+    // Tracked transaction depth must be reset to 0 and connection must close cleanly
+    expect(db.getTransactionDepth()).toBe(0);
+    expect(() => db.close()).not.toThrow();
+    expect(realDb.open).toBe(false);
   });
 
   it('uses WAL journal mode on file-backed DB and persists data reliably across close/reopen', async () => {
