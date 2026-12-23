@@ -1,4 +1,4 @@
-export type SqlParam = string | number | null | Uint8Array;
+export type SqlParam = string | number | null | Uint8Array | Buffer;
 
 export interface IDatabase {
   exec(sql: string): void;
@@ -6,6 +6,8 @@ export interface IDatabase {
   get<T = Record<string, unknown>>(sql: string, params?: SqlParam[]): T | undefined;
   all<T = Record<string, unknown>>(sql: string, params?: SqlParam[]): T[];
   transaction<T>(fn: () => T): T;
+  getJournalMode(): string;
+  isForeignKeysEnabled(): boolean;
   flush(): void;
   close(): void;
 }

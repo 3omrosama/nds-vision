@@ -363,8 +363,14 @@ export function DeviceFormDialog({
             )}
             <div className="space-y-0.5">
               <div className="font-semibold">
-                {testResult.reachable ? 'Real Connectivity Verified' : 'Connection Failed'} ·{' '}
-                {testResult.protocol}
+                {testResult.reachable
+                  ? testResult.probeType === 'tcp_only'
+                    ? 'TCP Port Reachable (Unauthenticated — Vendor Auth Not Verified)'
+                    : testResult.authenticated
+                      ? 'RTSP Authenticated Successfully'
+                      : 'RTSP Endpoint Reachable (No Auth Required)'
+                  : 'Connection Failed'}{' '}
+                · {testResult.protocol}
                 {testResult.latencyMs !== null ? ` (${testResult.latencyMs}ms)` : ''}
               </div>
               <div className="text-[11px] opacity-90">{testResult.message}</div>

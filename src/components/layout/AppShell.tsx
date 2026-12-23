@@ -106,13 +106,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div className="flex items-center gap-2.5">
             {summary?.encryptionStatus && (
               <Badge
-                variant={summary.encryptionStatus.osEncryptionAvailable ? 'online' : 'warning'}
+                variant={summary.encryptionStatus.osEncryptionAvailable ? 'online' : 'offline'}
                 title={`Credential encryption: ${summary.encryptionStatus.method}`}
               >
                 <Lock className="h-3 w-3" />
-                {summary.encryptionStatus.method === 'electron-safe-storage'
+                {summary.encryptionStatus.osEncryptionAvailable
                   ? 'OS DPAPI Encrypted'
-                  : 'Encrypted Vault'}
+                  : 'Encryption Unavailable'}
               </Badge>
             )}
             <Button size="sm" variant="outline" onClick={() => void refreshAll()}>

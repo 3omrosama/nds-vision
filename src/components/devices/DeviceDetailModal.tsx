@@ -127,15 +127,28 @@ export function DeviceDetailModal({ device, onClose, readOnly }: DeviceDetailMod
 
         {/* Dynamic Capability Matrix */}
         <div>
-          <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-            Detected Capabilities
-          </h3>
+          <div className="mb-2 flex items-center justify-between">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+              Implemented Capabilities (Active vs. Planned)
+            </h3>
+            <span className="font-mono text-[10px] text-muted-foreground">
+              {Object.values(device.capabilities).filter(Boolean).length}/
+              {CAPABILITY_LABELS.length} active
+            </span>
+          </div>
+          {device.vendor !== 'generic-rtsp' && (
+            <p className="mb-2 text-[11px] text-amber-300/90">
+              Phase 1 connectivity status reflects TCP port reachability only — vendor
+              authentication and automatic capability probing for {device.vendor.toUpperCase()} are
+              planned for later phases.
+            </p>
+          )}
           <div className="flex flex-wrap gap-1.5">
             {CAPABILITY_LABELS.map((cap) => {
               const supported = device.capabilities[cap.key];
               return (
                 <Badge key={cap.key} variant={supported ? 'online' : 'muted'}>
-                  {cap.label}: {supported ? 'Yes' : 'No'}
+                  {cap.label}: {supported ? 'Active' : 'Inactive / Planned'}
                 </Badge>
               );
             })}
