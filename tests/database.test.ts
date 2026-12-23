@@ -5,6 +5,7 @@ import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import {
   SqliteClient,
+  SqliteConnectionPoisonedError,
   type SqliteDriverLike,
   type TransactionErrorWithRollback,
 } from '../electron/database/sqlite-client';
@@ -354,10 +355,11 @@ describe('Native SQLite Database, WAL Mode, Rollback & Foreign Keys', () => {
     expect(realDb.open).toBe(false);
   });
 
-  it('preserves original error, records rollback errors, restores depth, and closes cleanly when ROLLBACK throws', () => {
+  it('marks connection poisoned when ROLLBACK fails leaving SQLite inTransaction, blocks subsequent transactions, and surfaces unclean shutdown', () => {
     const rollbackLogSpy = vi.fn();
-    const { wrapper, realDb, arm } = createFaultInjectingDriver((sql) => {
-      if (sql === 'ROLLBACK') {
+    let failRollback = true;
+    const { wrapper, realDb, executedSql, arm } = createFaultInjectingDriver((sql) => {
+      if (sql === 'ROLLBACK' && failRollback) {
         return new Error('Simulated catastrophic ROLLBACK error');
       }
       return null;
@@ -366,12 +368,18 @@ describe('Native SQLite Database, WAL Mode, Rollback & Foreign Keys', () => {
     const db = SqliteClient.fromDriver(wrapper, { onRollbackError: rollbackLogSpy });
     runMigrations(db);
     arm();
+    const now = new Date().toISOString();
 
     const originalError = new Error('Original business logic error');
     let caught: TransactionErrorWithRollback | undefined;
 
     try {
       db.transaction(() => {
+        db.run(
+          `INSERT INTO camera_groups (id, name, location, description, created_at, updated_at)
+           VALUES ('grp_uncommitted', 'Uncommitted', '', '', ?, ?)`,
+          [now, now]
+        );
         throw originalError;
       });
     } catch (err) {
@@ -387,9 +395,134 @@ describe('Native SQLite Database, WAL Mode, Rollback & Foreign Keys', () => {
     );
     expect(rollbackLogSpy).toHaveBeenCalledTimes(1);
 
-    // Tracked transaction depth must be reset to 0 and connection must close cleanly
+    // Underlying SQLite transaction is STILL active: connection MUST be poisoned and NEVER report depth 0
+    expect(realDb.inTransaction).toBe(true);
+    expect(db.isInTransaction()).toBe(true);
+    expect(db.isPoisoned()).toBe(true);
+    expect(db.getPoisonedReason()).toMatch(/ROLLBACK failed/i);
+    expect(db.getTransactionDepth()).toBeGreaterThan(0);
+
+    // Subsequent transactions MUST be rejected with a clear connection-state error without executing callback
+    const nextCallback = vi.fn();
+    const beginCountBefore = executedSql.filter((s) => s === 'BEGIN IMMEDIATE').length;
+    expect(() => db.transaction(nextCallback)).toThrow(SqliteConnectionPoisonedError);
+    expect(nextCallback).not.toHaveBeenCalled();
+    expect(executedSql.filter((s) => s === 'BEGIN IMMEDIATE')).toHaveLength(beginCountBefore);
+
+    // Recovery attempt fails safely while ROLLBACK still errors
+    expect(db.attemptRecovery()).toBe(false);
+    expect(db.isPoisoned()).toBe(true);
+    expect(db.isInTransaction()).toBe(true);
+
+    // Shutdown on poisoned/active-transaction connection MUST NOT silently claim clean shutdown
+    let shutdownErr: unknown;
+    try {
+      db.close();
+    } catch (err) {
+      shutdownErr = err;
+    }
+    expect(shutdownErr).toBeInstanceOf(SqliteConnectionPoisonedError);
+    expect((shutdownErr as SqliteConnectionPoisonedError).hadActiveTransaction).toBe(true);
+    expect((shutdownErr as Error).message).toMatch(/unclean sqlite shutdown/i);
+    // Underlying handle is still released so resources do not leak
+    expect(realDb.open).toBe(false);
+  });
+
+  it('allows explicit attemptRecovery() to restore a poisoned connection once ROLLBACK succeeds', () => {
+    let failRollback = true;
+    const { wrapper, realDb, arm } = createFaultInjectingDriver((sql) => {
+      if (sql === 'ROLLBACK' && failRollback) {
+        return new Error('Transient ROLLBACK I/O failure');
+      }
+      return null;
+    });
+
+    const db = SqliteClient.fromDriver(wrapper, { onRollbackError: () => {} });
+    runMigrations(db);
+    arm();
+    const now = new Date().toISOString();
+
+    expect(() =>
+      db.transaction(() => {
+        db.run(
+          `INSERT INTO camera_groups (id, name, location, description, created_at, updated_at)
+           VALUES ('grp_dirty', 'Dirty', '', '', ?, ?)`,
+          [now, now]
+        );
+        throw new Error('Trigger rollback');
+      })
+    ).toThrow('Trigger rollback');
+
+    expect(db.isPoisoned()).toBe(true);
+    expect(db.isInTransaction()).toBe(true);
+
+    // Once transient fault clears, explicit attemptRecovery() rolls back and restores clean state
+    failRollback = false;
+    expect(db.attemptRecovery()).toBe(true);
+    expect(db.isPoisoned()).toBe(false);
+    expect(db.isInTransaction()).toBe(false);
     expect(db.getTransactionDepth()).toBe(0);
+    expect(db.all(`SELECT id FROM camera_groups`)).toHaveLength(0);
+
+    // Normal transactions and clean shutdown now succeed
+    db.transaction(() => {
+      db.run(
+        `INSERT INTO camera_groups (id, name, location, description, created_at, updated_at)
+         VALUES ('grp_recovered', 'Recovered', '', '', ?, ?)`,
+        [now, now]
+      );
+    });
+    expect(db.all<{ id: string }>(`SELECT id FROM camera_groups`).map((r) => r.id)).toEqual([
+      'grp_recovered',
+    ]);
     expect(() => db.close()).not.toThrow();
+    expect(realDb.open).toBe(false);
+  });
+
+  it('never allows a throwing onRollbackError logger callback to mask the original transaction error', () => {
+    const loggerError = new Error('Diagnostic logger sink crashed');
+    const throwingLogger = vi.fn(() => {
+      throw loggerError;
+    });
+
+    const { wrapper, realDb, arm } = createFaultInjectingDriver((sql) => {
+      if (sql === 'ROLLBACK') {
+        return new Error('Simulated ROLLBACK failure');
+      }
+      return null;
+    });
+
+    const db = SqliteClient.fromDriver(wrapper, { onRollbackError: throwingLogger });
+    runMigrations(db);
+    arm();
+
+    const originalError = new Error('Primary application failure');
+    let caught: TransactionErrorWithRollback | undefined;
+
+    try {
+      db.transaction(() => {
+        throw originalError;
+      });
+    } catch (err) {
+      caught = err as TransactionErrorWithRollback;
+    }
+
+    // Original transaction error MUST remain the primary thrown error
+    expect(caught).toBe(originalError);
+    expect(throwingLogger).toHaveBeenCalledTimes(1);
+
+    // Both rollback error AND logger error are preserved as diagnostics
+    expect(caught?.rollbackErrors).toHaveLength(1);
+    expect((caught?.rollbackErrors?.[0].error as Error).message).toBe(
+      'Simulated ROLLBACK failure'
+    );
+    expect(caught?.rollbackErrors?.[0].loggerError).toBe(loggerError);
+    expect(caught?.loggerErrors).toHaveLength(1);
+    expect(caught?.loggerErrors?.[0].error).toBe(loggerError);
+
+    // Connection remains honestly marked poisoned and throws on unclean shutdown even if logger keeps throwing
+    expect(db.isPoisoned()).toBe(true);
+    expect(() => db.close()).toThrow(SqliteConnectionPoisonedError);
     expect(realDb.open).toBe(false);
   });
 

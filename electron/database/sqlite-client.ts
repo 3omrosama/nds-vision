@@ -23,8 +23,34 @@ export interface SqliteClientOptions {
   onRollbackError?: (rollbackErr: unknown, operation: string) => void;
 }
 
+export interface RollbackErrorDetail {
+  operation: string;
+  error: unknown;
+  loggerError?: unknown;
+}
+
 export interface TransactionErrorWithRollback extends Error {
-  rollbackErrors?: Array<{ operation: string; error: unknown }>;
+  rollbackErrors?: RollbackErrorDetail[];
+  loggerErrors?: Array<{ operation: string; error: unknown }>;
+}
+
+/**
+ * Thrown when a SQLite connection cannot be guaranteed to be in a clean transaction
+ * state (for example, after ROLLBACK fails while SQLite still holds an open transaction).
+ */
+export class SqliteConnectionPoisonedError extends Error {
+  readonly causeError?: unknown;
+  readonly hadActiveTransaction: boolean;
+
+  constructor(
+    message: string,
+    options?: { causeError?: unknown; hadActiveTransaction?: boolean }
+  ) {
+    super(message);
+    this.name = 'SqliteConnectionPoisonedError';
+    this.causeError = options?.causeError;
+    this.hadActiveTransaction = options?.hadActiveTransaction ?? false;
+  }
 }
 
 /**
@@ -39,6 +65,7 @@ export class SqliteClient implements IDatabase {
   private readonly isFileBacked: boolean;
   private readonly onRollbackError: (rollbackErr: unknown, operation: string) => void;
   private transactionDepth = 0;
+  private poisonedReason: string | null = null;
 
   private constructor(db: SqliteDriverLike, options: SqliteClientOptions = {}) {
     this.db = db;
@@ -91,23 +118,93 @@ export class SqliteClient implements IDatabase {
     return new SqliteClient(driver, options);
   }
 
+  private safeLogRecoveryError(err: unknown, operation: string): unknown {
+    try {
+      this.onRollbackError(err, operation);
+      return undefined;
+    } catch (loggerErr) {
+      return loggerErr;
+    }
+  }
+
   private attachRollbackError(
     originalErr: unknown,
     rollbackErr: unknown,
     operation: string
   ): void {
-    this.onRollbackError(rollbackErr, operation);
+    const loggerError = this.safeLogRecoveryError(rollbackErr, operation);
+
     if (originalErr && typeof originalErr === 'object') {
       const target = originalErr as TransactionErrorWithRollback;
       if (!Array.isArray(target.rollbackErrors)) {
         target.rollbackErrors = [];
       }
-      target.rollbackErrors.push({ operation, error: rollbackErr });
+      target.rollbackErrors.push({
+        operation,
+        error: rollbackErr,
+        ...(loggerError !== undefined ? { loggerError } : {}),
+      });
+
+      if (loggerError !== undefined) {
+        if (!Array.isArray(target.loggerErrors)) {
+          target.loggerErrors = [];
+        }
+        target.loggerErrors.push({ operation, error: loggerError });
+      }
+    }
+  }
+
+  private markPoisoned(reason: string): void {
+    if (!this.poisonedReason) {
+      this.poisonedReason = reason;
     }
   }
 
   getTransactionDepth(): number {
     return this.transactionDepth;
+  }
+
+  isInTransaction(): boolean {
+    return this.db.inTransaction;
+  }
+
+  isPoisoned(): boolean {
+    return this.poisonedReason !== null;
+  }
+
+  getPoisonedReason(): string | null {
+    return this.poisonedReason;
+  }
+
+  /**
+   * Explicitly attempts safe recovery of a poisoned connection by rolling back any
+   * lingering SQLite transaction. Returns true only when the driver is verified idle.
+   */
+  attemptRecovery(): boolean {
+    if (!this.db.open) {
+      return false;
+    }
+
+    if (this.db.inTransaction) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch (err) {
+        this.safeLogRecoveryError(err, 'RECOVERY_ROLLBACK');
+        const msg = err instanceof Error ? err.message : String(err);
+        this.markPoisoned(`Recovery ROLLBACK failed while SQLite transaction remained active: ${msg}`);
+        this.transactionDepth = Math.max(1, this.transactionDepth);
+        return false;
+      }
+    }
+
+    if (this.db.inTransaction) {
+      this.transactionDepth = Math.max(1, this.transactionDepth);
+      return false;
+    }
+
+    this.poisonedReason = null;
+    this.transactionDepth = 0;
+    return true;
   }
 
   exec(sql: string): void {
@@ -131,9 +228,27 @@ export class SqliteClient implements IDatabase {
   }
 
   transaction<T>(fn: () => T): T {
+    if (this.poisonedReason !== null) {
+      throw new SqliteConnectionPoisonedError(
+        `Cannot start SQLite transaction on a poisoned connection: ${this.poisonedReason}`,
+        { hadActiveTransaction: this.db.inTransaction }
+      );
+    }
+
     // Re-sync if an external operation closed the underlying SQLite transaction unexpectedly
     if (this.transactionDepth > 0 && !this.db.inTransaction) {
       this.transactionDepth = 0;
+    }
+
+    // Guard against starting a new outer transaction while SQLite is already in an active transaction
+    if (this.transactionDepth === 0 && this.db.inTransaction) {
+      this.markPoisoned(
+        'SQLite driver reported an active transaction while SqliteClient tracked depth 0.'
+      );
+      this.transactionDepth = 1;
+      throw new SqliteConnectionPoisonedError(this.poisonedReason!, {
+        hadActiveTransaction: true,
+      });
     }
 
     const depth = this.transactionDepth;
@@ -154,11 +269,26 @@ export class SqliteClient implements IDatabase {
             this.db.exec('ROLLBACK');
           } catch (rollbackErr) {
             this.attachRollbackError(err, rollbackErr, 'ROLLBACK');
+            if (this.db.inTransaction) {
+              const reason =
+                rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
+              this.markPoisoned(
+                `ROLLBACK failed and SQLite connection remains in an active transaction (${reason}).`
+              );
+            }
           }
         }
         throw err;
       } finally {
-        this.transactionDepth = 0;
+        if (this.db.inTransaction) {
+          // Never represent an active SQLite transaction as an idle connection.
+          this.markPoisoned(
+            'SQLite connection remained in an active transaction after outer transaction exited.'
+          );
+          this.transactionDepth = Math.max(1, this.transactionDepth);
+        } else {
+          this.transactionDepth = 0;
+        }
       }
     }
 
@@ -175,17 +305,29 @@ export class SqliteClient implements IDatabase {
       return result;
     } catch (err) {
       if (savepointCreated && this.db.inTransaction) {
+        let savepointRolledBack = false;
         try {
           this.db.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
+          savepointRolledBack = true;
         } catch (rollbackErr) {
           this.attachRollbackError(err, rollbackErr, `ROLLBACK TO SAVEPOINT ${spName}`);
+          const reason =
+            rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
+          this.markPoisoned(
+            `Nested ROLLBACK TO SAVEPOINT ${spName} failed; outer transaction state is dirty (${reason}).`
+          );
         }
 
-        if (this.db.inTransaction) {
+        if (savepointRolledBack && this.db.inTransaction) {
           try {
             this.db.exec(`RELEASE SAVEPOINT ${spName}`);
           } catch (releaseErr) {
             this.attachRollbackError(err, releaseErr, `RELEASE SAVEPOINT ${spName}`);
+            const reason =
+              releaseErr instanceof Error ? releaseErr.message : String(releaseErr);
+            this.markPoisoned(
+              `Nested cleanup RELEASE SAVEPOINT ${spName} failed (${reason}).`
+            );
           }
         }
       }
@@ -206,13 +348,56 @@ export class SqliteClient implements IDatabase {
   }
 
   flush(): void {
-    if (!this.isFileBacked || !this.db.open) return;
+    if (!this.isFileBacked || !this.db.open || this.poisonedReason !== null) return;
     this.db.pragma('wal_checkpoint(PASSIVE)');
   }
 
+  /**
+   * Closes the SQLite connection.
+   * If the connection is poisoned or still holds an active uncommitted transaction,
+   * refuses to silently report a clean shutdown: logs the condition, releases the
+   * handle safely without truncating WAL over an active transaction, and throws
+   * SqliteConnectionPoisonedError so callers know uncommitted work may have been aborted.
+   */
   close(): void {
+    if (!this.db.open) {
+      if (this.poisonedReason !== null) {
+        throw new SqliteConnectionPoisonedError(
+          `SQLite connection closed previously while poisoned: ${this.poisonedReason}`,
+          { hadActiveTransaction: false }
+        );
+      }
+      this.transactionDepth = 0;
+      return;
+    }
+
+    const activeTxn = this.db.inTransaction;
+    if (activeTxn || this.poisonedReason !== null) {
+      const reason =
+        this.poisonedReason ??
+        'Shutdown requested while an active uncommitted SQLite transaction was still open.';
+      this.markPoisoned(reason);
+
+      const shutdownError = new SqliteConnectionPoisonedError(
+        `Unclean SQLite shutdown: ${reason} Potentially uncommitted transaction state could not be safely committed or rolled back.`,
+        { hadActiveTransaction: activeTxn }
+      );
+      this.safeLogRecoveryError(shutdownError, 'SHUTDOWN_WITH_POISONED_CONNECTION');
+
+      try {
+        this.db.close();
+      } catch (closeErr) {
+        this.attachRollbackError(shutdownError, closeErr, 'CLOSE');
+      } finally {
+        if (!this.db.open) {
+          this.transactionDepth = 0;
+        }
+      }
+
+      throw shutdownError;
+    }
+
     this.transactionDepth = 0;
-    if (!this.db.open) return;
     if (this.isFileBacked) {
       try {
         this.db.pragma('wal_checkpoint(TRUNCATE)');
