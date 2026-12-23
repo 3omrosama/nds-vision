@@ -8,6 +8,29 @@ export interface ICredentialCipher {
   decrypt(ciphertext: string): string;
 }
 
+export class CredentialEncryptionUnavailableError extends Error {
+  constructor(
+    message = 'OS-backed credential encryption (Electron safeStorage) is unavailable on this system. Persistent credential saving is disabled to prevent unrecoverable or plaintext storage. Ensure Windows DPAPI / OS keyring is available and unlocked.'
+  ) {
+    super(message);
+    this.name = 'CredentialEncryptionUnavailableError';
+  }
+}
+
+export class CredentialEncryptionMethodMismatchError extends Error {
+  readonly storedMethod: string;
+  readonly activeMethod: string;
+
+  constructor(storedMethod: string, activeMethod: string) {
+    super(
+      `Stored credential was encrypted using "${storedMethod}", which is incompatible with the active cipher "${activeMethod}". Existing encrypted data has been preserved; re-enter and save the device password to re-encrypt it with OS secure storage.`
+    );
+    this.name = 'CredentialEncryptionMethodMismatchError';
+    this.storedMethod = storedMethod;
+    this.activeMethod = activeMethod;
+  }
+}
+
 /**
  * Production cipher powered by Electron safeStorage (Windows DPAPI / macOS Keychain / Linux libsecret).
  */
@@ -28,19 +51,23 @@ export class ElectronSafeStorageCipher implements ICredentialCipher {
   }
 
   isAvailable(): boolean {
-    return this.safeStorage.isEncryptionAvailable();
+    try {
+      return Boolean(this.safeStorage.isEncryptionAvailable());
+    } catch {
+      return false;
+    }
   }
 
   encrypt(plaintext: string): string {
     if (!this.isAvailable()) {
-      throw new Error('OS credential encryption (Electron safeStorage) is not available');
+      throw new CredentialEncryptionUnavailableError();
     }
     return this.safeStorage.encryptString(plaintext).toString('base64');
   }
 
   decrypt(ciphertext: string): string {
     if (!this.isAvailable()) {
-      throw new Error('OS credential encryption (Electron safeStorage) is not available');
+      throw new CredentialEncryptionUnavailableError();
     }
     const buf = Buffer.from(ciphertext, 'base64');
     return this.safeStorage.decryptString(buf);
@@ -48,43 +75,22 @@ export class ElectronSafeStorageCipher implements ICredentialCipher {
 }
 
 /**
- * Authenticated AES-256-GCM cipher for headless Node environments & automated tests
- * where Electron's safeStorage binding does not exist. Never stores plaintext.
+ * Fail-closed cipher used whenever OS-backed credential encryption is unavailable.
+ * Never silently falls back to an ephemeral in-memory key or plaintext.
  */
-export class AesGcmCipher implements ICredentialCipher {
-  readonly method = 'aes-256-gcm';
-  private readonly key: Buffer;
-
-  constructor(keyMaterial?: Buffer) {
-    this.key = keyMaterial ?? crypto.randomBytes(32);
-    if (this.key.length !== 32) {
-      throw new Error('AES-256-GCM key must be 32 bytes');
-    }
-  }
+export class UnavailableCredentialCipher implements ICredentialCipher {
+  readonly method = 'unavailable';
 
   isAvailable(): boolean {
-    return true;
+    return false;
   }
 
-  encrypt(plaintext: string): string {
-    const iv = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv('aes-256-gcm', this.key, iv);
-    const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
-    const authTag = cipher.getAuthTag();
-    return Buffer.concat([iv, authTag, encrypted]).toString('base64');
+  encrypt(_plaintext: string): string {
+    throw new CredentialEncryptionUnavailableError();
   }
 
-  decrypt(ciphertext: string): string {
-    const raw = Buffer.from(ciphertext, 'base64');
-    if (raw.length < 28) {
-      throw new Error('Invalid encrypted credential payload');
-    }
-    const iv = raw.subarray(0, 12);
-    const authTag = raw.subarray(12, 28);
-    const encrypted = raw.subarray(28);
-    const decipher = crypto.createDecipheriv('aes-256-gcm', this.key, iv);
-    decipher.setAuthTag(authTag);
-    return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+  decrypt(_ciphertext: string): string {
+    throw new CredentialEncryptionUnavailableError();
   }
 }
 
@@ -97,6 +103,7 @@ interface CredentialRow {
 /**
  * Stores encrypted credentials in SQLite's device_credentials table referenced by opaque UUID.
  * Plaintext passwords never touch disk or leave the main process.
+ * Refuses to persist credentials when OS-backed encryption is unavailable.
  */
 export class CredentialStore {
   private readonly db: IDatabase;
@@ -108,9 +115,10 @@ export class CredentialStore {
   }
 
   getStatus(): { osEncryptionAvailable: boolean; method: string } {
+    const available = this.cipher.isAvailable();
     return {
-      osEncryptionAvailable: this.cipher.isAvailable(),
-      method: this.cipher.method,
+      osEncryptionAvailable: available,
+      method: available ? this.cipher.method : 'unavailable',
     };
   }
 
@@ -118,8 +126,13 @@ export class CredentialStore {
     if (!plaintext) {
       throw new Error('Cannot save empty secret; call deleteSecret instead');
     }
-    const refId = existingRefId || `cred_${crypto.randomUUID()}`;
+    if (!this.cipher.isAvailable()) {
+      throw new CredentialEncryptionUnavailableError();
+    }
+
+    // Encrypt BEFORE mutating the database so any encryption failure leaves DB untouched.
     const encryptedPayload = this.cipher.encrypt(plaintext);
+    const refId = existingRefId || `cred_${crypto.randomUUID()}`;
     const now = new Date().toISOString();
 
     this.db.run(
@@ -142,7 +155,26 @@ export class CredentialStore {
       [refId]
     );
     if (!row) return null;
+
+    if (!this.cipher.isAvailable()) {
+      throw new CredentialEncryptionUnavailableError();
+    }
+
+    // Preserve existing encrypted metadata and refuse unsafe cross-cipher decryption.
+    if (row.encryption_method !== this.cipher.method) {
+      throw new CredentialEncryptionMethodMismatchError(row.encryption_method, this.cipher.method);
+    }
+
     return this.cipher.decrypt(row.encrypted_payload);
+  }
+
+  getEncryptionMethod(refId: string | null | undefined): string | null {
+    if (!refId) return null;
+    const row = this.db.get<{ encryption_method: string }>(
+      `SELECT encryption_method FROM device_credentials WHERE ref_id = ?`,
+      [refId]
+    );
+    return row?.encryption_method ?? null;
   }
 
   hasSecret(refId: string | null | undefined): boolean {

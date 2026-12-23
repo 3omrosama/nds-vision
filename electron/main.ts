@@ -1,10 +1,14 @@
 import path from 'node:path';
 import { app, BrowserWindow, ipcMain, Notification, safeStorage, session } from 'electron';
-import { AesGcmCipher, ElectronSafeStorageCipher } from './core/credential-store';
+import {
+  ElectronSafeStorageCipher,
+  UnavailableCredentialCipher,
+} from './core/credential-store';
 import { Logger } from './core/logger';
 import { VmsEngine } from './core/vms-engine';
 import { SqliteClient } from './database/sqlite-client';
 import { registerIpcHandlers } from './ipc/handlers';
+import { isTrustedAppUrl, type IpcOriginPolicy } from './ipc/origin-validator';
 
 const logger = new Logger('ElectronMain');
 
@@ -14,6 +18,16 @@ let isShuttingDown = false;
 
 const isDev = Boolean(process.env.VITE_DEV_SERVER_URL) || !app.isPackaged;
 const devServerUrl = process.env.VITE_DEV_SERVER_URL || 'http://127.0.0.1:5173';
+const expectedIndexHtmlPath = path.resolve(__dirname, '../../dist/index.html');
+
+function createOriginPolicy(): IpcOriginPolicy {
+  return {
+    isDev,
+    devServerUrl,
+    expectedIndexHtmlPath,
+    getMainWebContents: () => mainWindow?.webContents ?? null,
+  };
+}
 
 function configureSecurityHeaders(): void {
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
@@ -31,6 +45,8 @@ function configureSecurityHeaders(): void {
 }
 
 function createMainWindow(): BrowserWindow {
+  const originPolicy = createOriginPolicy();
+
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -52,9 +68,12 @@ function createMainWindow(): BrowserWindow {
   // Block untrusted external window popups and navigations
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, targetUrl) => {
-    const allowedPrefix = isDev ? devServerUrl : 'file://';
-    if (!targetUrl.startsWith(allowedPrefix)) {
-      logger.warn('Blocked navigation to external URL', { targetUrl });
+    const check = isTrustedAppUrl(targetUrl, originPolicy);
+    if (!check.allowed) {
+      logger.warn('Blocked navigation to untrusted URL', {
+        targetUrl,
+        reason: check.reason,
+      });
       event.preventDefault();
     }
   });
@@ -66,7 +85,7 @@ function createMainWindow(): BrowserWindow {
   if (isDev) {
     void win.loadURL(devServerUrl);
   } else {
-    void win.loadFile(path.join(__dirname, '../../dist/index.html'));
+    void win.loadFile(expectedIndexHtmlPath);
   }
 
   win.on('closed', () => {
@@ -83,13 +102,14 @@ async function bootstrapVmsEngine(): Promise<VmsEngine> {
 
   const db = await SqliteClient.open(dbPath);
 
-  const cipher = safeStorage.isEncryptionAvailable()
-    ? new ElectronSafeStorageCipher(safeStorage)
+  const safeStorageCipher = new ElectronSafeStorageCipher(safeStorage);
+  const cipher = safeStorageCipher.isAvailable()
+    ? safeStorageCipher
     : (() => {
-        logger.warn(
-          'OS safeStorage unavailable in current environment; falling back to ephemeral AES-256-GCM session key'
+        logger.error(
+          'OS-backed credential encryption (Electron safeStorage) is unavailable. Persistent credential saving is disabled.'
         );
-        return new AesGcmCipher();
+        return new UnavailableCredentialCipher();
       })();
 
   const engine = new VmsEngine({
@@ -104,11 +124,16 @@ async function bootstrapVmsEngine(): Promise<VmsEngine> {
     },
   });
 
-  registerIpcHandlers(ipcMain, engine, {
-    version: app.getVersion(),
-    platform: process.platform,
-    electron: process.versions.electron,
-  });
+  registerIpcHandlers(
+    ipcMain,
+    engine,
+    {
+      version: app.getVersion(),
+      platform: process.platform,
+      electron: process.versions.electron,
+    },
+    createOriginPolicy()
+  );
 
   return engine;
 }

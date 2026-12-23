@@ -120,7 +120,7 @@ export class VmsEngine {
 
   async shutdown(): Promise<void> {
     this.logger.info('Shutting down VMS Core Engine');
-    await this.streams.stopAll();
+    await this.streams.stopAll({ markDisposed: true });
     this.db.close();
   }
 }

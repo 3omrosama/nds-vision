@@ -9,21 +9,20 @@ import {
 
 /**
  * Hikvision Vendor Adapter (ISAPI + RTSP).
- * Phase 1: Real TCP reachability verification on configured HTTP/HTTPS/RTSP ports.
- * Phase 4: Full Hikvision ISAPI Digest auth, deviceInfo, channel enumeration, stream URLs.
- * Phase 5: ISAPI PTZ, playback search/export, alertStream events.
+ * Phase 1: Real TCP port reachability verification ONLY (no ISAPI authentication).
+ * Planned: Phase 4 (ISAPI Digest auth, deviceInfo, channels, stream URLs), Phase 5 (PTZ, playback, events).
  */
 export class HikvisionAdapter implements IVendorAdapter {
   readonly metadata = {
     id: 'hikvision' as const,
     displayName: 'Hikvision',
     description:
-      'Hikvision DVR/NVR & IP camera adapter (ISAPI). Phase 1 verifies TCP connectivity; full ISAPI integration arrives in Phase 4.',
+      'Hikvision DVR/NVR & IP camera adapter. Phase 1 verifies TCP port reachability only; ISAPI authentication and channel sync are planned for Phase 4.',
     defaultHttpPort: 80,
     defaultHttpsPort: 443,
     defaultOnvifPort: 80,
     defaultRtspPort: 554,
-    implementationPhase: 'Phase 1 (TCP Probe) -> Phase 4 (ISAPI Integration)',
+    implementationPhase: 'Phase 1: TCP Probe Only | Planned: Phase 4 (ISAPI Integration)',
     capabilities: createBaseCapabilities(),
   };
 
@@ -35,18 +34,22 @@ export class HikvisionAdapter implements IVendorAdapter {
     if (!tcp.reachable) {
       return {
         reachable: false,
-        protocol: ctx.useHttps ? 'HTTPS/TCP' : 'HTTP/TCP',
+        authenticated: false,
+        probeType: 'failed',
+        protocol: 'TCP',
         latencyMs: null,
-        message: tcp.error || `Hikvision device unreachable at ${ctx.host}:${port}`,
+        message: tcp.error || `TCP port ${port} unreachable at ${ctx.host}`,
         checkedAt,
       };
     }
 
     return {
       reachable: true,
-      protocol: ctx.useHttps ? 'HTTPS/TCP' : 'HTTP/TCP',
+      authenticated: false,
+      probeType: 'tcp_only',
+      protocol: 'TCP',
       latencyMs: tcp.latencyMs,
-      message: `Hikvision port ${port} TCP reachable (${tcp.latencyMs}ms). Full ISAPI authentication arrives in Phase 4.`,
+      message: `TCP port ${port} is reachable (${tcp.latencyMs}ms). Hikvision ISAPI authentication and capabilities are planned for Phase 4 and were NOT verified.`,
       checkedAt,
     };
   }

@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { SqliteClient } from '../electron/database/sqlite-client';
-import { AesGcmCipher } from '../electron/core/credential-store';
 import { Logger } from '../electron/core/logger';
 import { VmsEngine } from '../electron/core/vms-engine';
 import { MockRtspServer } from './mocks/mock-rtsp-server';
+import { createTestSafeStorageCipher } from './helpers/test-cipher';
 
 const silentLogger = new Logger('ConnTest', () => {});
 
@@ -20,7 +20,7 @@ describe('Device Connectivity & Real RTSP Probes', () => {
     const db = await SqliteClient.open(':memory:');
     const engine = new VmsEngine({
       db,
-      cipher: new AesGcmCipher(),
+      cipher: createTestSafeStorageCipher(),
       baseDataDir: '/tmp/nds-conn',
       logger: silentLogger,
     });
@@ -45,6 +45,8 @@ describe('Device Connectivity & Real RTSP Probes', () => {
 
     const probe = await engine.devices.testConnection(dev.id, 2000);
     expect(probe.reachable).toBe(false);
+    expect(probe.authenticated).toBe(false);
+    expect(probe.probeType).toBe('failed');
 
     const updated = engine.devices.get(dev.id)!;
     expect(updated.status).toBe('offline');
@@ -53,11 +55,12 @@ describe('Device Connectivity & Real RTSP Probes', () => {
     await engine.shutdown();
   });
 
-  it('verifies real RTSP OPTIONS 200 OK and Digest 401 -> authenticated 200 OK recovery', async () => {
+  it('verifies real RTSP OPTIONS Digest 401 -> authenticated 200 OK recovery', async () => {
     const mockNvr = new MockRtspServer({
       requireDigestAuth: {
         username: 'admin',
         password: 'CorrectNvrPassword!',
+        qop: 'auth',
       },
       serverHeader: 'MockHik-RTSP/2.0',
     });
@@ -67,7 +70,7 @@ describe('Device Connectivity & Real RTSP Probes', () => {
     const db = await SqliteClient.open(':memory:');
     const engine = new VmsEngine({
       db,
-      cipher: new AesGcmCipher(),
+      cipher: createTestSafeStorageCipher(),
       baseDataDir: '/tmp/nds-conn',
       logger: silentLogger,
     });
@@ -89,6 +92,7 @@ describe('Device Connectivity & Real RTSP Probes', () => {
     // 1. Wrong password -> 401 -> offline
     const failProbe = await engine.devices.testConnection(dev.id, 3000);
     expect(failProbe.reachable).toBe(false);
+    expect(failProbe.authenticated).toBe(false);
     expect(failProbe.statusCode).toBe(401);
     expect(failProbe.requiresAuth).toBe(true);
     expect(engine.devices.get(dev.id)!.status).toBe('offline');
@@ -101,6 +105,8 @@ describe('Device Connectivity & Real RTSP Probes', () => {
 
     const okProbe = await engine.devices.testConnection(dev.id, 3000);
     expect(okProbe.reachable).toBe(true);
+    expect(okProbe.authenticated).toBe(true);
+    expect(okProbe.probeType).toBe('rtsp_authenticated');
     expect(okProbe.statusCode).toBe(200);
     expect(okProbe.serverHeader).toBe('MockHik-RTSP/2.0');
 

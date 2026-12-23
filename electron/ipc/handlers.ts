@@ -3,6 +3,7 @@ import type { IpcMain } from 'electron';
 import type { IpcResult } from '../../shared/contracts';
 import type { VmsEngine } from '../core/vms-engine';
 import { ALLOWED_IPC_CHANNELS, IPC_CHANNELS, type IpcChannel } from './channels';
+import { validateIpcSender, type IpcOriginPolicy } from './origin-validator';
 import {
   createDeviceSchema,
   createGroupSchema,
@@ -142,11 +143,11 @@ export function createIpcHandlers(engine: VmsEngine, runtimeMeta: AppRuntimeMeta
     [IPC_CHANNELS.SETTINGS_UPDATE]: (payload) =>
       wrapResult(() => {
         const partial = updateSettingsSchema.parse(payload);
-        const updated = engine.settings.update(partial);
+        // Validate against live StreamManager BEFORE persisting to SQLite so state stays consistent.
         if (partial.maxConcurrentStreams !== undefined) {
-          engine.streams.setMaxConcurrentStreams(updated.maxConcurrentStreams);
+          engine.streams.setMaxConcurrentStreams(partial.maxConcurrentStreams);
         }
-        return updated;
+        return engine.settings.update(partial);
       }),
   };
 }
@@ -154,7 +155,8 @@ export function createIpcHandlers(engine: VmsEngine, runtimeMeta: AppRuntimeMeta
 export function registerIpcHandlers(
   ipcMain: IpcMain,
   engine: VmsEngine,
-  runtimeMeta: AppRuntimeMeta
+  runtimeMeta: AppRuntimeMeta,
+  originPolicy: IpcOriginPolicy
 ): void {
   const handlers = createIpcHandlers(engine, runtimeMeta);
 
@@ -164,19 +166,14 @@ export function registerIpcHandlers(
     }
     ipcMain.removeHandler(channel);
     ipcMain.handle(channel, async (event, payload) => {
-      // Security check: ensure request originates from our local app frame
-      const senderUrl = event.senderFrame?.url ?? '';
-      const isTrustedOrigin =
-        senderUrl.startsWith('http://127.0.0.1:5173') ||
-        senderUrl.startsWith('http://localhost:5173') ||
-        senderUrl.startsWith('file://');
-
-      if (!isTrustedOrigin) {
-        engine.logger.warn('Blocked IPC call from untrusted sender origin', {
+      const check = validateIpcSender(event, originPolicy);
+      if (!check.allowed) {
+        engine.logger.warn('Blocked IPC call from untrusted sender', {
           channel,
-          senderUrl,
+          reason: check.reason,
+          senderUrl: event.senderFrame?.url ?? '',
         });
-        return { ok: false, error: 'Untrusted IPC sender origin' };
+        return { ok: false, error: `Untrusted IPC sender: ${check.reason ?? 'rejected'}` };
       }
 
       return handler(payload);

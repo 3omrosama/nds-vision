@@ -163,9 +163,17 @@ export interface UpsertChannelInput {
   subStreamUrl?: string;
 }
 
+export type ConnectivityProbeType =
+  | 'tcp_only'
+  | 'rtsp_unauthenticated'
+  | 'rtsp_authenticated'
+  | 'failed';
+
 export interface ConnectivityTestResult {
   deviceId?: string;
   reachable: boolean;
+  authenticated: boolean;
+  probeType: ConnectivityProbeType;
   protocol: string;
   latencyMs: number | null;
   statusCode?: number;

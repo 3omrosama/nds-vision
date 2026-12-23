@@ -9,20 +9,20 @@ import {
 
 /**
  * Tenda Vendor Adapter.
- * Phase 1: Real TCP reachability verification on configured device ports.
- * Phase 4: Vendor-specific capability probing and Tenda RTSP/ONVIF profile handling.
+ * Phase 1: Real TCP port reachability verification ONLY (no Tenda/ONVIF authentication).
+ * Planned: Phase 4 (vendor-specific capability probing and profile handling).
  */
 export class TendaAdapter implements IVendorAdapter {
   readonly metadata = {
     id: 'tenda' as const,
     displayName: 'Tenda',
     description:
-      'Tenda NVR & security camera adapter. Phase 1 verifies TCP connectivity; full vendor integration arrives in Phase 4.',
+      'Tenda NVR & security camera adapter. Phase 1 verifies TCP port reachability only; vendor authentication and profile probing are planned for Phase 4.',
     defaultHttpPort: 80,
     defaultHttpsPort: 443,
     defaultOnvifPort: 8000,
     defaultRtspPort: 554,
-    implementationPhase: 'Phase 1 (TCP Probe) -> Phase 4 (Tenda Integration)',
+    implementationPhase: 'Phase 1: TCP Probe Only | Planned: Phase 4 (Tenda Integration)',
     capabilities: createBaseCapabilities(),
   };
 
@@ -34,18 +34,22 @@ export class TendaAdapter implements IVendorAdapter {
     if (!tcp.reachable) {
       return {
         reachable: false,
-        protocol: ctx.useHttps ? 'HTTPS/TCP' : 'HTTP/TCP',
+        authenticated: false,
+        probeType: 'failed',
+        protocol: 'TCP',
         latencyMs: null,
-        message: tcp.error || `Tenda device unreachable at ${ctx.host}:${port}`,
+        message: tcp.error || `TCP port ${port} unreachable at ${ctx.host}`,
         checkedAt,
       };
     }
 
     return {
       reachable: true,
-      protocol: ctx.useHttps ? 'HTTPS/TCP' : 'HTTP/TCP',
+      authenticated: false,
+      probeType: 'tcp_only',
+      protocol: 'TCP',
       latencyMs: tcp.latencyMs,
-      message: `Tenda port ${port} TCP reachable (${tcp.latencyMs}ms). Full vendor profile probing arrives in Phase 4.`,
+      message: `TCP port ${port} is reachable (${tcp.latencyMs}ms). Tenda vendor authentication and capability probing are planned for Phase 4 and were NOT verified.`,
       checkedAt,
     };
   }

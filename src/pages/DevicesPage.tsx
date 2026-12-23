@@ -161,7 +161,9 @@ export function DevicesPage() {
         <div
           className={`flex items-center justify-between rounded-md border px-4 py-2.5 text-xs ${
             lastProbeBanner.reachable
-              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+              ? lastProbeBanner.probeType === 'tcp_only'
+                ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
               : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
           }`}
         >
@@ -218,17 +220,26 @@ export function DevicesPage() {
                     return (
                       <tr key={dev.id} className="hover:bg-accent/25">
                         <td className="px-4 py-2.5">
-                          <Badge
-                            variant={
-                              dev.status === 'online'
-                                ? 'online'
-                                : dev.status === 'offline' || dev.status === 'error'
-                                  ? 'offline'
-                                  : 'muted'
-                            }
-                          >
-                            {dev.status}
-                          </Badge>
+                          <div className="flex flex-col items-start gap-1">
+                            <Badge
+                              variant={
+                                dev.status === 'online'
+                                  ? 'online'
+                                  : dev.status === 'offline' || dev.status === 'error'
+                                    ? 'offline'
+                                    : 'muted'
+                              }
+                            >
+                              {dev.status === 'online' && dev.vendor !== 'generic-rtsp'
+                                ? 'tcp reachable'
+                                : dev.status}
+                            </Badge>
+                            {dev.status === 'online' && dev.vendor !== 'generic-rtsp' && (
+                              <span className="text-[10px] text-amber-400/90">
+                                unauthenticated
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="px-4 py-2.5">
                           <div className="font-medium text-foreground">{dev.name}</div>
