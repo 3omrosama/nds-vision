@@ -1,0 +1,23 @@
+appId: com.ndsvision.vms
+productName: NDS Vision
+copyright: Copyright © 2026 NDS Vision
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - node_modules/sql.js/dist/sql-wasm.wasm
+  - package.json
+asarUnpack:
+  - node_modules/sql.js/dist/sql-wasm.wasm
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: NDS Vision

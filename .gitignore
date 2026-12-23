@@ -1,0 +1,45 @@
+# Dependencies
+node_modules/
+
+# Build & packaging outputs
+dist/
+dist-electron/
+release/
+
+# Environment & secrets (keep .env.example templates)
+.env
+.env.local
+.env.*.local
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+
+# Local SQLite databases & runtime media data
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.db
+recordings/
+snapshots/
+userData/
+
+# Logs, caches & test artifacts
+*.log
+npm-debug.log*
+coverage/
+.vitest/
+.vite/
+.cache/
+tmp/
+temp/
+
+# Personal IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

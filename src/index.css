@@ -1,0 +1,60 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root,
+  .dark {
+    --background: 220 38% 6%;
+    --foreground: 210 30% 94%;
+    --card: 220 32% 9%;
+    --card-foreground: 210 30% 94%;
+    --popover: 220 32% 10%;
+    --popover-foreground: 210 30% 94%;
+    --primary: 199 89% 48%;
+    --primary-foreground: 222 47% 7%;
+    --secondary: 218 26% 15%;
+    --secondary-foreground: 210 30% 90%;
+    --muted: 218 25% 13%;
+    --muted-foreground: 215 18% 58%;
+    --accent: 217 28% 17%;
+    --accent-foreground: 210 30% 96%;
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 217 25% 18%;
+    --input: 217 25% 18%;
+    --ring: 199 89% 48%;
+    --radius: 0.5rem;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+  }
+
+  body {
+    @apply bg-background text-foreground font-sans text-[13px] leading-relaxed;
+  }
+}
+
+/* Compact custom scrollbars for SOC high-density panels */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: hsl(220 38% 6%);
+}
+::-webkit-scrollbar-thumb {
+  background: hsl(217 24% 22%);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: hsl(217 24% 30%);
+}
